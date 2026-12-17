@@ -15,6 +15,10 @@
   table { border-collapse: collapse; margin-top: 12px; width: 100%; }
   th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: right; font-size: 12px; }
   th:first-child, td:first-child { text-align: left; }
+  label.inline { font-weight: normal; margin-top: 10px; }
+  label.inline input { width: auto; }
+  #warnings { margin-top: 10px; color: #a15c00; }
+  #inspect td { text-align: left; }
 </style>
 </head>
 <body>
@@ -27,10 +31,15 @@
 <label>Ground Level</label><input id="hf_ground">
 <label>CU Name</label><input id="hf_cu">
 
+<label class="inline"><input type="checkbox" id="opt_fallback"> If gross weight is missing, use WEIGHT instead (not recommended)</label>
+
 <div id="status">Connecting to Trimble Connect...</div>
 <button id="btnPreview" disabled>Show Values</button>
 <button id="btnGenerate" disabled>Generate Report</button>
+<button id="btnInspect" disabled>Inspect Weight Properties</button>
 
+<div id="warnings"></div>
+<div id="inspect"></div>
 <div id="preview"></div>
 <div id="materialTakeoff"></div>
 
@@ -48,11 +57,26 @@ function bucketFor(weightPerM_kg) {
 const BUCKET_ORDER = ["XS", "S", "M", "L", "XL", "XXL"];
 
 let API = null;
-let modelObjectsCache = []; // {material, weightM_kg, weightNet_t}
+let modelObjectsCache = []; // {material, profile, weightM_kg, weight_t}
+let loadReport = null;      // what was read / skipped in the last load
+
+// ---- Gross weight lookup ------------------------------------------------
+// The report uses Tekla's GROSS weight (WEIGHT_GROSS = weight before cuts
+// and fittings). Tekla does not send WEIGHT_GROSS to Trimble Connect by
+// default; it has to be added to the IFC export as a custom property set
+// (see README.md). These are the names we accept, in priority order:
+//   - WEIGHT_GROSS          -> custom property set, named like the Tekla attribute
+//   - tk_WEIGHT_GROSS       -> same, with the company tk_ prefix (iTwo_CS.xml)
+//   - Gross weight / ...    -> custom property set with a friendlier name
+//   - GrossWeight           -> IFC base quantities (Qto_*BaseQuantities)
+const GROSS_WEIGHT_NAMES = ["WEIGHT_GROSS", "TK_WEIGHT_GROSS", "GROSS_WEIGHT", "GROSS WEIGHT", "WEIGHT GROSS", "GROSSWEIGHT"];
+const FALLBACK_WEIGHT_NAMES = ["WEIGHT"];
 
 const statusEl = document.getElementById("status");
 const btn = document.getElementById("btnGenerate");
 const btnPreview = document.getElementById("btnPreview");
+const btnInspect = document.getElementById("btnInspect");
+const warningsEl = document.getElementById("warnings");
 
 async function init() {
   try {
@@ -61,6 +85,7 @@ async function init() {
     statusEl.textContent = "Connected. Select objects in the viewer, then click Generate Report.";
     btn.disabled = false;
     btnPreview.disabled = false;
+    btnInspect.disabled = false;
   } catch (err) {
     statusEl.textContent = "Connection error: " + err.message;
     console.error(err);
@@ -71,57 +96,141 @@ function onEvent(event, data) {
   console.log("TC event:", event, data);
 }
 
+// Fetch properties of everything currently selected in the viewer.
+async function getSelectedProperties() {
+  const result = [];
+  const modelObjectsList = await API.viewer.getObjects({ selected: true });
+  console.log("modelObjectsList (selected):", modelObjectsList);
+  for (const mo of modelObjectsList) {
+    const runtimeIds = (mo.objects || []).map(o => o.id);
+    if (!runtimeIds.length) continue;
+    const propsList = await API.viewer.getObjectProperties(mo.modelId, runtimeIds);
+    result.push(...propsList);
+  }
+  return result;
+}
+
 // ---- Read currently selected objects & their properties ---------------
 // Uses the viewer's current selection (selected: true) rather than trying
 // to fetch every object automatically — this matches Trimble's ObjectSelector.
 async function loadObjects() {
   modelObjectsCache = [];
+  const useFallback = document.getElementById("opt_fallback").checked;
+  loadReport = { usedNames: {}, missingWeight: [], missingLength: [], usedFallback: 0 };
 
-  const modelObjectsList = await API.viewer.getObjects({ selected: true });
-  console.log("modelObjectsList (selected):", modelObjectsList);
+  const propsList = await getSelectedProperties();
+  if (propsList.length) console.log("RAW propsList[0]:", JSON.stringify(propsList[0], null, 2));
 
-  for (const mo of modelObjectsList) {
-    const runtimeIds = (mo.objects || []).map(o => o.id);
-    if (!runtimeIds.length) continue;
+  for (const obj of propsList) {
+    if (!isSteelClass(obj)) continue; // matches .rpt rule: MATERIAL_TYPE==STEEL && CLASS_ATTR in [500-599]∪[1100-1199]
 
-    const propsList = await API.viewer.getObjectProperties(mo.modelId, runtimeIds);
-    console.log("RAW propsList[0]:", JSON.stringify(propsList[0], null, 2));
+    const material = findProp(obj, "MATERIAL");
+    const profile = findProp(obj, "PROFILE") || "Unknown";
+    if (!material) continue;
 
-    for (const obj of propsList) {
-      if (!isSteelClass(obj)) continue; // matches .rpt rule: MATERIAL_TYPE==STEEL && CLASS_ATTR in [500-599]∪[1100-1199]
+    // Gross weight only. WEIGHT / WEIGHT_NET are NOT used unless the user
+    // explicitly ticks the fallback option.
+    let weightHit = findPropEntry(obj, GROSS_WEIGHT_NAMES);
+    if (!weightHit && useFallback) {
+      weightHit = findPropEntry(obj, FALLBACK_WEIGHT_NAMES);
+      if (weightHit) loadReport.usedFallback++;
+    }
+    const weightGross_kg = weightHit ? parseWeightKg(weightHit.value) : NaN;
+    if (isNaN(weightGross_kg)) {
+      loadReport.missingWeight.push(`${profile} (${findProp(obj, "NAME") || "no name"})`);
+      continue;
+    }
+    loadReport.usedNames[weightHit.name] = (loadReport.usedNames[weightHit.name] || 0) + 1;
 
-      const material = findProp(obj, "MATERIAL");
-      const profile = findProp(obj, "PROFILE") || "Unknown";
-
-      // Different models sync different field sets. Fall back through
-      // known variants in order of preference.
-      const weightNetRaw = findProp(obj, "WEIGHT_GROSS") ?? findProp(obj, "WEIGHT");
-      const weightGrossRaw = findProp(obj, "WEIGHT_GROSS") ?? findProp(obj, "WEIGHT");
-      const lengthRaw = findProp(obj, "LENGTH_GROSS") ?? findProp(obj, "LENGTH");
-      const weightMRaw = findProp(obj, "WEIGHT_M"); // some models provide this directly (kg/m)
-
-      const weightNet_kg = parseFloat(weightNetRaw);
-      let weightPerM_kg;
-
-      if (weightMRaw != null && !isNaN(parseFloat(weightMRaw))) {
-        weightPerM_kg = parseFloat(weightMRaw); // already kg/m
-      } else {
-        const weightGross_kg = parseFloat(weightGrossRaw);
-        const lengthMm = parseFloat(lengthRaw);
-        if (isNaN(weightGross_kg) || isNaN(lengthMm) || lengthMm === 0) continue;
-        weightPerM_kg = (weightGross_kg * 1000) / lengthMm; // kg/m = kg / (mm/1000)
+    // kg/m for size bucketing: WEIGHT_M if the model provides it, otherwise
+    // gross weight / gross length.
+    const weightMRaw = findProp(obj, "WEIGHT_M");
+    let weightPerM_kg = parseFloat(weightMRaw);
+    if (isNaN(weightPerM_kg)) {
+      const lengthHit = findPropEntry(obj, ["LENGTH_GROSS", "TK_LENGTH_GROSS", "LENGTH"]);
+      const lengthMm = parseFloat(lengthHit ? lengthHit.value : NaN);
+      if (isNaN(lengthMm) || lengthMm === 0) {
+        loadReport.missingLength.push(`${profile} (${findProp(obj, "NAME") || "no name"})`);
+        continue;
       }
+      weightPerM_kg = (weightGross_kg * 1000) / lengthMm; // kg/m = kg / (mm/1000)
+    }
 
-      if (!material || isNaN(weightPerM_kg)) continue;
+    modelObjectsCache.push({
+      material,
+      profile,
+      weightM_kg: weightPerM_kg,
+      weight_t: weightGross_kg / 1000 // kg -> tons for report
+    });
+  }
+}
 
-      modelObjectsCache.push({
-        material,
-        profile,
-        weightM_kg: weightPerM_kg,
-        weightNet_t: (isNaN(weightNet_kg) ? weightPerM_kg : weightNet_kg) / 1000 // kg -> tons for report
-      });
+// Weight values can arrive as numbers or strings such as "123.4 kg" / "0.12 t".
+// Plain numbers are treated as kg.
+function parseWeightKg(value) {
+  if (value == null) return NaN;
+  if (typeof value === "number") return value;
+  const str = String(value).trim();
+  const num = parseFloat(str.replace(",", "."));
+  if (isNaN(num)) return NaN;
+  if (/\b(t|ton|tons|tonne|tonnes)\s*$/i.test(str)) return num * 1000;
+  return num;
+}
+
+// Shows a summary of which property the weight came from and what was skipped.
+function renderWarnings() {
+  const r = loadReport;
+  if (!r) { warningsEl.innerHTML = ""; return; }
+  const parts = [];
+  const used = Object.entries(r.usedNames).map(([n, c]) => `${escapeHtml(n)} (${c})`).join(", ");
+  if (used) parts.push(`<span style="color:#333">Weight read from: ${used}</span>`);
+  if (r.usedFallback) {
+    parts.push(`⚠ ${r.usedFallback} object(s) had no gross weight — WEIGHT was used instead, so totals are NOT pure gross weight.`);
+  }
+  if (r.missingWeight.length) {
+    parts.push(`⚠ ${r.missingWeight.length} steel object(s) were EXCLUDED because no gross weight property was found ` +
+      `(e.g. ${r.missingWeight.slice(0, 5).map(escapeHtml).join("; ")}). ` +
+      `Add WEIGHT_GROSS to the Tekla IFC export (see README), or click "Inspect Weight Properties" to see what this model contains.`);
+  }
+  if (r.missingLength.length) {
+    parts.push(`⚠ ${r.missingLength.length} object(s) were excluded because no WEIGHT_M or length was found to work out kg/m ` +
+      `(e.g. ${r.missingLength.slice(0, 5).map(escapeHtml).join("; ")}).`);
+  }
+  warningsEl.innerHTML = parts.join("<br>");
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// ---- Property inspector --------------------------------------------------
+// Lists every weight/length-related property of the first selected object,
+// with its property set, so you can check what Tekla actually exported.
+async function inspectSelection() {
+  const el = document.getElementById("inspect");
+  const propsList = await getSelectedProperties();
+  if (!propsList.length) {
+    el.innerHTML = "<p>Nothing selected. Select one steel part in the viewer and try again.</p>";
+    return;
+  }
+  const obj = propsList[0];
+  const rows = [];
+  for (const pset of (obj.properties || obj.propertySets || [])) {
+    for (const p of (pset.properties || [])) {
+      if (/weight|gross|length|mass/i.test(p.name || "")) {
+        rows.push(`<tr><td>${escapeHtml(pset.name || "")}</td><td>${escapeHtml(p.name || "")}</td><td>${escapeHtml(p.value)}</td></tr>`);
+      }
     }
   }
+  const grossHit = findPropEntry(obj, GROSS_WEIGHT_NAMES);
+  el.innerHTML =
+    `<h3>Weight properties of first selected object (${propsList.length} selected)</h3>` +
+    `<p>${grossHit
+      ? `✔ Gross weight found: <b>${escapeHtml(grossHit.name)}</b> = ${escapeHtml(grossHit.value)}`
+      : `✘ No gross weight property found on this object. Re-export from Tekla with WEIGHT_GROSS in a property set (see README).`}</p>` +
+    (rows.length
+      ? `<table><tr><th>Property set</th><th>Property</th><th>Value</th></tr>${rows.join("")}</table>`
+      : "<p>No weight or length properties at all on this object.</p>");
 }
 
 // Same rule as the reference .rpt (lines 1534/1653/1719):
@@ -135,11 +244,22 @@ function isSteelClass(obj) {
 
 // Looks through an object's property sets for a property by name.
 function findProp(obj, propName) {
+  const hit = findPropEntry(obj, [propName]);
+  return hit ? hit.value : null;
+}
+
+// Like findProp but takes several candidate names (in priority order) and
+// returns { name, value } so we can report which property was used.
+function findPropEntry(obj, names) {
   const psets = obj.properties || obj.propertySets || [];
-  for (const pset of psets) {
-    const props = pset.properties || [];
-    for (const p of props) {
-      if ((p.name || "").toUpperCase() === propName) return p.value;
+  for (const wanted of names) {
+    const w = wanted.toUpperCase();
+    for (const pset of psets) {
+      for (const p of (pset.properties || [])) {
+        if ((p.name || "").toUpperCase() === w && p.value != null && p.value !== "") {
+          return { name: p.name, value: p.value };
+        }
+      }
     }
   }
   return null;
@@ -155,7 +275,7 @@ function buildMaterialTakeoff() {
       rows[key] = { material: o.material, profile: o.profile, count: 0, totalTons: 0 };
     }
     rows[key].count += 1;
-    rows[key].totalTons += o.weightNet_t;
+    rows[key].totalTons += o.weight_t;
   }
   return Object.values(rows).sort((a, b) =>
     a.material === b.material ? a.profile.localeCompare(b.profile) : a.material.localeCompare(b.material)
@@ -163,7 +283,7 @@ function buildMaterialTakeoff() {
 }
 
 function renderMaterialTakeoff(rows) {
-  let html = "<h3>Material Takeoff</h3><table><tr><th>Material</th><th>Profile</th><th>Qty</th><th>Total (t)</th></tr>";
+  let html = "<h3>Material Takeoff</h3><table><tr><th>Material</th><th>Profile</th><th>Qty</th><th>Gross weight (t)</th></tr>";
   let grandTotal = 0;
   for (const r of rows) {
     grandTotal += r.totalTons;
@@ -183,7 +303,7 @@ function buildTable() {
     if (!table[o.material]) {
       table[o.material] = { XS: 0, S: 0, M: 0, L: 0, XL: 0, XXL: 0 };
     }
-    table[o.material][bucket] += o.weightNet_t;
+    table[o.material][bucket] += o.weight_t;
   }
   return table;
 }
@@ -227,8 +347,9 @@ function generatePDF(table) {
 
   doc.setFontSize(8);
   doc.text("This report is generated automatically from live model data synced to Trimble Connect.", 14, 44);
+  doc.text("All weights are Tekla gross weights (WEIGHT_GROSS), in tonnes.", 14, 48);
 
-  let y = 54;
+  let y = 56;
   const colX = [14, 60, 80, 100, 120, 140, 160, 180];
   const headers = ["Material", ...BUCKET_ORDER, "Total"];
   doc.setFontSize(9);
@@ -246,14 +367,20 @@ function generatePDF(table) {
   doc.save(`QTO_Steel_${project}_${rev}.pdf`);
 }
 
-btnPreview.addEventListener("click", async () => {
+async function runReport(withPdf) {
   btn.disabled = true;
   btnPreview.disabled = true;
   statusEl.textContent = "Reading selected objects...";
-  await loadObjects();
-  statusEl.textContent = `Found ${modelObjectsCache.length} matching steel object(s).`;
+  try {
+    await loadObjects();
+    statusEl.textContent = `Found ${modelObjectsCache.length} matching steel object(s).`;
+  } catch (err) {
+    statusEl.textContent = "Error reading objects: " + err.message;
+    console.error(err);
+  }
   btn.disabled = false;
   btnPreview.disabled = false;
+  renderWarnings();
 
   if (modelObjectsCache.length === 0) {
     document.getElementById("preview").innerHTML = "";
@@ -264,27 +391,18 @@ btnPreview.addEventListener("click", async () => {
   const table = buildTable();
   renderPreview(table);
   renderMaterialTakeoff(buildMaterialTakeoff());
-});
+  if (withPdf) generatePDF(table);
+}
 
-btn.addEventListener("click", async () => {
-  btn.disabled = true;
-  btnPreview.disabled = true;
-  statusEl.textContent = "Reading selected objects...";
-  await loadObjects();
-  statusEl.textContent = `Found ${modelObjectsCache.length} matching steel object(s).`;
-  btn.disabled = false;
-  btnPreview.disabled = false;
-
-  if (modelObjectsCache.length === 0) {
-    document.getElementById("preview").innerHTML = "";
-    document.getElementById("materialTakeoff").innerHTML = "";
-    return;
+btnPreview.addEventListener("click", () => runReport(false));
+btn.addEventListener("click", () => runReport(true));
+btnInspect.addEventListener("click", async () => {
+  try {
+    await inspectSelection();
+  } catch (err) {
+    document.getElementById("inspect").textContent = "Error: " + err.message;
+    console.error(err);
   }
-
-  const table = buildTable();
-  renderPreview(table);
-  renderMaterialTakeoff(buildMaterialTakeoff());
-  generatePDF(table);
 });
 
 init();
