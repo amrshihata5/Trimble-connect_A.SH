@@ -71,7 +71,7 @@ which property was used and how many objects used it.
 
 ## Property names the extension accepts as gross weight
 
-In priority order (not case-sensitive): `WEIGHT_GROSS`, `GROSS_WEIGHT`,
+In priority order (not case-sensitive): `WEIGHT_GROSS`, `tk_WEIGHT_GROSS`, `GROSS_WEIGHT`,
 `Gross weight`, `Weight gross`, `GrossWeight` (IFC base quantities).
 
 Values can be plain numbers (read as kg) or text such as `123.4 kg` / `0.12 t`.

@@ -66,9 +66,10 @@ let loadReport = null;      // what was read / skipped in the last load
 // default; it has to be added to the IFC export as a custom property set
 // (see README.md). These are the names we accept, in priority order:
 //   - WEIGHT_GROSS          -> custom property set, named like the Tekla attribute
+//   - tk_WEIGHT_GROSS       -> same, with the company tk_ prefix (iTwo_CS.xml)
 //   - Gross weight / ...    -> custom property set with a friendlier name
 //   - GrossWeight           -> IFC base quantities (Qto_*BaseQuantities)
-const GROSS_WEIGHT_NAMES = ["WEIGHT_GROSS", "GROSS_WEIGHT", "GROSS WEIGHT", "WEIGHT GROSS", "GROSSWEIGHT"];
+const GROSS_WEIGHT_NAMES = ["WEIGHT_GROSS", "TK_WEIGHT_GROSS", "GROSS_WEIGHT", "GROSS WEIGHT", "WEIGHT GROSS", "GROSSWEIGHT"];
 const FALLBACK_WEIGHT_NAMES = ["WEIGHT"];
 
 const statusEl = document.getElementById("status");
@@ -146,7 +147,8 @@ async function loadObjects() {
     const weightMRaw = findProp(obj, "WEIGHT_M");
     let weightPerM_kg = parseFloat(weightMRaw);
     if (isNaN(weightPerM_kg)) {
-      const lengthMm = parseFloat(findProp(obj, "LENGTH_GROSS") ?? findProp(obj, "LENGTH"));
+      const lengthHit = findPropEntry(obj, ["LENGTH_GROSS", "TK_LENGTH_GROSS", "LENGTH"]);
+      const lengthMm = parseFloat(lengthHit ? lengthHit.value : NaN);
       if (isNaN(lengthMm) || lengthMm === 0) {
         loadReport.missingLength.push(`${profile} (${findProp(obj, "NAME") || "no name"})`);
         continue;
